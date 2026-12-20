@@ -1,0 +1,417 @@
+diff --git a/collections/luci-light/Makefile b/collections/luci-light/Makefile
+index d0d1997..b1baa51 100644
+--- a/collections/luci-light/Makefile
++++ b/collections/luci-light/Makefile
+@@ -19,7 +19,8 @@ LUCI_DEPENDS:= \
+ 	+luci-theme-bootstrap \
+ 	+rpcd-mod-rrdns \
+ 	+uhttpd \
+-	+uhttpd-mod-ubus
++	+uhttpd-mod-ubus \
++	+uhttpd-mod-ucode
+ 
+ PKG_LICENSE:=Apache-2.0
+ 
+diff --git a/modules/luci-base/root/usr/share/rpcd/ucode/luci b/modules/luci-base/root/usr/share/rpcd/ucode/luci
+index 08f9abd..7755fbd 100644
+--- a/modules/luci-base/root/usr/share/rpcd/ucode/luci
++++ b/modules/luci-base/root/usr/share/rpcd/ucode/luci
+@@ -3,7 +3,7 @@
+ 
+ 'use strict';
+ 
+-import { stdin, access, dirname, basename, open, popen, glob, lsdir, readfile, readlink, realpath, error } from 'fs';
++import { stdin, access, dirname, basename, open, popen, glob, lsdir, readfile, readlink, realpath, stat, error } from 'fs';
+ import { cursor } from 'uci';
+ 
+ import { init_list, init_index, init_enabled, conntrack_list, process_list } from 'luci.sys';
+@@ -18,6 +18,40 @@ function shellquote(s) {
+ 	return `'${replace(s, "'", "'\\''")}'`;
+ }
+ 
++function read_cpu_stat() {
++	const fd = open('/proc/stat', 'r');
++	if (!fd)
++		return null;
++	const line = fd.read('line');
++	fd.close();
++	if (!line)
++		return null;
++	const parts = split(trim(line), /[ \t]+/);
++	if (parts[0] != 'cpu' || length(parts) < 8)
++		return null;
++	const user = +parts[1], nice = +parts[2], sys = +parts[3], idle = +parts[4],
++	      iowait = +parts[5], irq = +parts[6], softirq = +parts[7], steal = +(parts[8] || 0);
++	return {
++		idle: idle + iowait,
++		total: user + nice + sys + idle + iowait + irq + softirq + steal
++	};
++}
++
++let _cpu_stat_prev = read_cpu_stat();
++let _cpu_usage_last = null;
++
++let _features_cache_key = null;
++let _features_static_cache = null;
++
++function features_cache_key() {
++	let parts = [];
++	for (let p in [ '/lib/apk/db/installed', '/usr/lib/opkg/status', '/usr/sbin/hostapd', '/usr/sbin/wpa_supplicant' ]) {
++		const st = stat(p);
++		push(parts, st ? `${st.mtime}:${st.size}` : '-');
++	}
++	return join('|', parts);
++}
++
+ function callPackageVersionCheck(pkg) {
+ 	let version = "";
+ 
+@@ -229,7 +263,16 @@ const methods = {
+ 				mptcp:      access('/proc/sys/net/mptcp/enabled'),
+ 			};
+ 
+-			const wifi_features = [ 
++			const cache_key = features_cache_key();
++			if (_features_static_cache && _features_cache_key == cache_key) {
++				for (let k, v in _features_static_cache)
++					result[k] = v;
++				return result;
++			}
++
++			let static_feats = {};
++
++			const wifi_features = [
+ 				'11ac',
+ 				'11ax',
+ 				'11be',
+@@ -246,17 +289,17 @@ const methods = {
+ 			];
+ 
+ 			if (access('/usr/sbin/hostapd')) {
+-				result.hostapd = { cli: access('/usr/sbin/hostapd_cli') == true };
++				static_feats.hostapd = { cli: access('/usr/sbin/hostapd_cli') == true };
+ 
+ 				for (let feature in wifi_features)
+-					result.hostapd[feature] = system(`/usr/sbin/hostapd -v${feature} >/dev/null 2>/dev/null`) == 0;
++					static_feats.hostapd[feature] = system(`/usr/sbin/hostapd -v${feature} >/dev/null 2>/dev/null`) == 0;
+ 			}
+ 
+ 			if (access('/usr/sbin/wpa_supplicant')) {
+-				result.wpasupplicant = { cli: access('/usr/sbin/wpa_cli') == true };
++				static_feats.wpasupplicant = { cli: access('/usr/sbin/wpa_cli') == true };
+ 
+ 				for (let feature in wifi_features)
+-					result.wpasupplicant[feature] = system(`/usr/sbin/wpa_supplicant -v${feature} >/dev/null 2>/dev/null`) == 0;
++					static_feats.wpasupplicant[feature] = system(`/usr/sbin/wpa_supplicant -v${feature} >/dev/null 2>/dev/null`) == 0;
+ 			}
+ 
+ 			let fd = popen('dnsmasq --version 2>/dev/null');
+@@ -268,8 +311,8 @@ const methods = {
+ 					for (let opt in split(m?.[1], ' ')) {
+ 						let f = replace(opt, 'no-', '', 1);
+ 
+-						result.dnsmasq ??= {};
+-						result.dnsmasq[lc(f)] = (f == opt);
++						static_feats.dnsmasq ??= {};
++						static_feats.dnsmasq[lc(f)] = (f == opt);
+ 					}
+ 				}
+ 
+@@ -280,13 +323,13 @@ const methods = {
+ 
+ 			if (fd) {
+ 				for (let line = fd.read('line'); length(line); line = fd.read('line')) {
+-					result.odhcpd ??= {};
++					static_feats.odhcpd ??= {};
+ 
+ 					const m = match(line, /^Features: (.+)\n$/);
+ 
+ 					for (let opt in split(m?.[1], ' ')) {
+ 						let f = replace(opt, 'no-', '', 1);
+-						result.odhcpd[lc(f)] = (f == opt);
++						static_feats.odhcpd[lc(f)] = (f == opt);
+ 					}
+ 				}
+ 
+@@ -294,7 +337,7 @@ const methods = {
+ 			}
+ 
+ 			// This check can be removed after v25 release
+-			result.netifd_vrf = match(callPackageVersionCheck('netifd'), /^20[0-9][0-9]/s)?.[0] >= 2025;
++			static_feats.netifd_vrf = match(callPackageVersionCheck('netifd'), /^20[0-9][0-9]/s)?.[0] >= 2025;
+ 
+ 			fd = popen('ipset --help 2>/dev/null');
+ 
+@@ -307,8 +350,8 @@ const methods = {
+ 						const m = match(line, /^ +([\w:,]+)\t+([0-9]+)\t/);
+ 
+ 						if (m) {
+-							result.ipset ??= {};
+-							result.ipset[m[1]] ??= +m[2];
++							static_feats.ipset ??= {};
++							static_feats.ipset[m[1]] ??= +m[2];
+ 						}
+ 					}
+ 				}
+@@ -330,6 +373,11 @@ const methods = {
+ 				}
+ 			}
+ 
++			_features_cache_key = cache_key;
++			_features_static_cache = static_feats;
++			for (let k, v in static_feats)
++				result[k] = v;
++
+ 			return result;
+ 		}
+ 	},
+@@ -718,17 +766,21 @@ const methods = {
+ 
+ 	getCPUUsage: {
+ 		call: function() {
+-			const fd = popen('top -n1 | awk \'/^CPU/ {printf("%d%", 100 - $8)}\'');
+-			if (fd) {
+-				let cpuusage = fd.read('all');
+-				if (!cpuusage)
+-					cpuusage = '?';
+-				fd.close();
+-
+-				return { cpuusage: cpuusage };
+-			} else {
++			const cur = read_cpu_stat();
++			if (!cur)
+ 				return { cpuusage: error() };
++			if (!_cpu_stat_prev) {
++				_cpu_stat_prev = cur;
++				return { cpuusage: _cpu_usage_last ?? '0%' };
+ 			}
++			const idle_delta = cur.idle - _cpu_stat_prev.idle;
++			const total_delta = cur.total - _cpu_stat_prev.total;
++			_cpu_stat_prev = cur;
++			if (total_delta <= 0)
++				return { cpuusage: _cpu_usage_last ?? '0%' };
++			const usage = Math.round((1 - idle_delta / total_delta) * 100);
++			_cpu_usage_last = `${usage}%`;
++			return { cpuusage: _cpu_usage_last };
+ 		}
+ 	},
+ 
+diff --git a/modules/luci-base/ucode/controller/admin/index.uc b/modules/luci-base/ucode/controller/admin/index.uc
+index d433e11..bb03e23 100644
+--- a/modules/luci-base/ucode/controller/admin/index.uc
++++ b/modules/luci-base/ucode/controller/admin/index.uc
+@@ -1,7 +1,9 @@
+ // Copyright 2022 Jo-Philipp Wich <jo@mein.io>
+ // Licensed to the public under the Apache License 2.0.
+ 
++import { glob, stat } from 'fs';
+ import { load_catalog, change_catalog, get_translations } from 'luci.core';
++import { revision as luciversion } from 'luci.version';
+ 
+ const ubus_types = [
+ 	null,
+@@ -122,17 +124,51 @@ return {
+ 	},
+ 
+ 	action_translations: function(reqlang) {
++		const lang = (reqlang != null && reqlang != '') ? reqlang : dispatcher.lang;
++		let cat_count = 0, cat_mtime = 0, cat_size = 0;
++
++		if (lang && match(lang, /^[A-Za-z0-9_-]+$/)) {
++			for (let p in (glob(`/usr/lib/lua/luci/i18n/*.${lang}.lmo`) || [])) {
++				const st = stat(p);
++				if (st) {
++					cat_count++;
++					cat_size += st.size;
++					if (st.mtime > cat_mtime)
++						cat_mtime = st.mtime;
++				}
++			}
++		}
++
++		const etag = sprintf('"%s-%s-%d-%d-%d"', luciversion || '0', lang || 'en', cat_count, cat_size, cat_mtime);
++		const qs = http.getenv('QUERY_STRING') || '';
++		const cache_ctrl = (index(qs, 'v=') >= 0) ? 'public, max-age=86400' : 'public, max-age=3600';
++		const inm = http.getenv('HTTP_IF_NONE_MATCH') || http.getenv('headers')?.['if-none-match'];
++
++		http.header('ETag', etag);
++		http.header('Cache-Control', cache_ctrl);
++
++		if (inm == etag) {
++			http.status(304, 'Not Modified');
++			http.write_headers();
++			return;
++		}
++
+ 		if (reqlang != null && reqlang != dispatcher.lang) {
+ 			load_catalog(reqlang, '/usr/lib/lua/luci/i18n');
+ 			change_catalog(reqlang);
+ 		}
+ 
+ 		http.prepare_content('application/javascript; charset=UTF-8');
+-		http.write('window.TR={');
+-
+-		get_translations((key, val) => http.write(sprintf('"%08x":%J,', key, val)));
+-
+-		http.write('};');
++		let chunk = [ 'window.TR={' ];
++		get_translations((key, val) => {
++			push(chunk, sprintf('"%08x":%J,', key, val));
++			if (length(chunk) >= 256) {
++				http.write(join('', chunk));
++				chunk = [];
++			}
++		});
++		push(chunk, '};');
++		http.write(join('', chunk));
+ 	},
+ 
+ 	action_logout: function() {
+diff --git a/modules/luci-base/ucode/dispatcher.uc b/modules/luci-base/ucode/dispatcher.uc
+index 91b17a3..411aa97 100644
+--- a/modules/luci-base/ucode/dispatcher.uc
++++ b/modules/luci-base/ucode/dispatcher.uc
+@@ -1,7 +1,7 @@
+ // Copyright 2022 Jo-Philipp Wich <jo@mein.io>
+ // Licensed to the public under the Apache License 2.0.
+ 
+-import { open, readfile, stat, glob, lsdir, unlink, basename } from 'fs';
++import { open, readfile, stat, glob, lsdir, unlink, basename, rename, readlink } from 'fs';
+ import { striptags, entityencode } from 'html';
+ import { connect } from 'ubus';
+ import { cursor } from 'uci';
+@@ -13,8 +13,7 @@ import { default as LuCIRuntime } from 'luci.runtime';
+ import { urldecode, urlencode } from 'luci.http';
+ import { get_challenges, verify } from 'luci.authplugins';
+ 
+-let ubus = connect();
+-let uci = cursor();
++let ubus, uci;
+ 
+ let indexcache = "/tmp/luci-indexcache";
+ 
+@@ -422,11 +421,14 @@ function build_pagetree() {
+ 	}
+ 
+ 	if (cachefile) {
+-		let fd = open(cachefile, 'w', 0600);
++		let tmpfile = `${cachefile}.${readlink('/proc/self') || rand()}.tmp`;
++		let fd = open(tmpfile, 'w', 0600);
+ 
+ 		if (fd) {
+-			fd.write(tree);
+-			fd.close();
++			let ok = (fd.write(tree) != null);
++
++			if (!fd.close() || !ok || !rename(tmpfile, cachefile))
++				unlink(tmpfile);
+ 		}
+ 	}
+ 
+@@ -910,6 +912,8 @@ function run_action(request_path, lang, tree, resolved, action) {
+ 
+ dispatch = function(_http, path) {
+ 	http = _http;
++	ubus ??= connect();
++	uci ??= cursor();
+ 
+ 	let version = determine_version();
+ 	let lang = determine_request_language();
+diff --git a/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/40_dhcp.js b/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/40_dhcp.js
+index bada283..a360dce 100644
+--- a/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/40_dhcp.js
++++ b/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/40_dhcp.js
+@@ -8,6 +8,7 @@
+ 
+ return baseclass.extend({
+ 	title: _('DHCP Leases'),
++	deferFirstLoad: true,
+ 
+ 	load() {
+ 		return Promise.all([
+diff --git a/modules/luci-mod-status/htdocs/luci-static/resources/view/status/index.js b/modules/luci-mod-status/htdocs/luci-static/resources/view/status/index.js
+index e9379ef..f19cea4 100644
+--- a/modules/luci-mod-status/htdocs/luci-static/resources/view/status/index.js
++++ b/modules/luci-mod-status/htdocs/luci-static/resources/view/status/index.js
+@@ -32,10 +32,16 @@ return view.extend({
+ 		}
+ 	},
+ 
+-	invokeIncludesLoad: function(includes, first_load) {
++	invokeIncludesLoad: function(includes, first_load, deferred_only) {
+ 		var tasks = [], has_load = false;
+ 
+ 		for (var i = 0; i < includes.length; i++) {
++			var is_deferred = !!includes[i].deferFirstLoad;
++			if (deferred_only ? !is_deferred : (first_load && is_deferred)) {
++				tasks.push(null);
++				continue;
++			}
++
+ 			if (includes[i].hide && !first_load) {
+ 				tasks.push(null);
+ 				continue;
+@@ -56,12 +62,28 @@ return view.extend({
+ 		return has_load ? Promise.all(tasks) : Promise.resolve(null);
+ 	},
+ 
+-	poll_status: function(includes, containers, first_load) {
+-		return network.flushCache().then(L.bind(
+-			this.invokeIncludesLoad, this, includes, first_load
++	poll_status: function(includes, containers, first_load, deferred_only) {
++		var prep = deferred_only ? Promise.resolve() : network.flushCache();
++		return prep.then(L.bind(
++			this.invokeIncludesLoad, this, includes, first_load, deferred_only
+ 		)).then(function(results) {
+ 			for (var i = 0; i < includes.length; i++) {
+ 				var content = null;
++				var is_deferred = !!includes[i].deferFirstLoad;
++
++				if (deferred_only && !is_deferred)
++					continue;
++
++				if (first_load && !deferred_only && is_deferred) {
++					containers[i].parentNode.style.display = '';
++					containers[i].parentNode.classList.add('fade-in');
++					if (!includes[i].hide) {
++						dom.content(containers[i],
++							E('p', {}, E('em', { 'class': 'spinning' }, [ _('Collecting data...') ]))
++						);
++					}
++					continue;
++				}
+ 
+ 				if (includes[i].hide && !first_load)
+ 					continue;
+@@ -149,8 +171,14 @@ return view.extend({
+ 			containers.push(container);
+ 		}
+ 
+-		return this.poll_status(includes, containers, true).then(L.bind(function() {
+-			return poll.add(L.bind(this.poll_status, this, includes, containers))
++		var hasDeferred = includes.some(function(inc) { return !!inc.deferFirstLoad; });
++		return this.poll_status(includes, containers, true, false).then(L.bind(function() {
++			if (hasDeferred) {
++				Promise.resolve().then(L.bind(function() {
++					return this.poll_status(includes, containers, true, true);
++				}, this)).catch(function() {});
++			}
++			return poll.add(L.bind(this.poll_status, this, includes, containers, false, false));
+ 		}, this)).then(function() {
+ 			return rv;
+ 		});
+diff --git a/themes/luci-theme-bootstrap/ucode/template/themes/bootstrap/header.ut b/themes/luci-theme-bootstrap/ucode/template/themes/bootstrap/header.ut
+index e23892b..37302fe 100644
+--- a/themes/luci-theme-bootstrap/ucode/template/themes/bootstrap/header.ut
++++ b/themes/luci-theme-bootstrap/ucode/template/themes/bootstrap/header.ut
+@@ -41,8 +41,8 @@
+ 		{% if (css): %}
+ 		<style title="text/css">{{ css }}</style>
+ 		{% endif %}
+-		<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}"></script>
+-		<script src="{{ resource }}/cbi.js"></script>
++		<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}?v={{ version.luciversion }}"></script>
++		<script src="{{ resource }}/cbi.js?v={{ version.luciversion }}"></script>
+ 	</head>
+ 
+ 	<body class="lang_{{ dispatcher.lang }}" data-page="{{ entityencode(join('-', length(ctx.request_path) ? ctx.request_path : ctx.path), true) }}">
